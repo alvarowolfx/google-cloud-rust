@@ -23,12 +23,108 @@ use crate::model::{
 use crate::query::query_handle::build_get_job;
 use google_cloud_bigquery_v2::client::JobService;
 use google_cloud_bigquery_v2::model::JobReference;
+use google_cloud_gax::error::rpc::Code;
 use google_cloud_gax::options::RequestOptionsBuilder;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ReadSessionInfo {
     pub(crate) streams: Vec<String>,
     pub(crate) arrow_schema: Option<bytes::Bytes>,
+}
+
+/// Returns `true` if `sql` contains an `ORDER BY` token pair outside string
+/// literals, quoted identifiers, and SQL comments.
+fn contains_order_by(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut prev_was_order = false;
+
+    while i < len {
+        match bytes[i] {
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' => {
+                i += 1;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(len);
+            }
+            q @ (b'\'' | b'"') => {
+                if i + 2 < len && bytes[i + 1] == q && bytes[i + 2] == q {
+                    i += 3;
+                    while i < len {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if i + 2 < len && bytes[i] == q && bytes[i + 1] == q && bytes[i + 2] == q {
+                            i += 3;
+                            break;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == b'\\' {
+                            i += 2;
+                            continue;
+                        }
+                        if bytes[i] == q {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                prev_was_order = false;
+            }
+            b'`' => {
+                i += 1;
+                while i < len && bytes[i] != b'`' {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+                i = (i + 1).min(len);
+                prev_was_order = false;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let token = &bytes[start..i];
+                if prev_was_order && token.eq_ignore_ascii_case(b"by") {
+                    return true;
+                }
+                prev_was_order = token.eq_ignore_ascii_case(b"order");
+            }
+            b if b.is_ascii_whitespace() => {
+                i += 1;
+            }
+            _ => {
+                prev_was_order = false;
+                i += 1;
+            }
+        }
+    }
+
+    false
 }
 
 pub(crate) async fn try_create_read_session(
@@ -43,18 +139,26 @@ pub(crate) async fn try_create_read_session(
 
     let job = get_job.send().await?;
 
-    let dest_table = job
-        .configuration
-        .and_then(|c| c.query)
-        .and_then(|q| q.destination_table);
-
-    let Some(dest_table) = dest_table else {
+    let Some(query_config) = job.configuration.and_then(|c| c.query) else {
         return Ok(None);
     };
 
+    // Multi-stream `ReadSession` reads do not preserve row ordering across
+    // streams, so keep ordered queries (or jobs without SQL text) on the
+    // single `_default` job stream.
+    if query_config.query.trim().is_empty() || contains_order_by(&query_config.query) {
+        return Ok(None);
+    }
+
+    let Some(dest_table) = query_config.destination_table else {
+        return Ok(None);
+    };
+
+    // `CreateReadSession` rejects partition (`$`) and snapshot (`@`) decorators.
     if dest_table.project_id.is_empty()
         || dest_table.dataset_id.is_empty()
         || dest_table.table_id.is_empty()
+        || dest_table.table_id.contains(['$', '@'])
     {
         return Ok(None);
     }
@@ -64,7 +168,7 @@ pub(crate) async fn try_create_read_session(
         dest_table.project_id, dest_table.dataset_id, dest_table.table_id
     );
 
-    let session = read_client
+    let session = match read_client
         .create_read_session()
         .with_options(options.clone())
         .with_idempotency(true)
@@ -81,7 +185,24 @@ pub(crate) async fn try_create_read_session(
                 ),
         )
         .send()
-        .await?;
+        .await
+    {
+        Ok(session) => session,
+        // Fall back to the `_default` job stream when the caller lacks
+        // `bigquery.readsessions.create` or the destination table cannot be
+        // read via `CreateReadSession`.
+        Err(err)
+            if err.status().is_some_and(|s| {
+                matches!(
+                    s.code,
+                    Code::PermissionDenied | Code::InvalidArgument | Code::FailedPrecondition
+                )
+            }) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     let arrow_schema = match session.schema {
         Some(ReadSessionSchema::ArrowSchema(schema)) if !schema.serialized_schema.is_empty() => {
@@ -184,11 +305,48 @@ mod tests {
         Ok(())
     }
 
+    #[test_case::test_case("SELECT id FROM t ORDER BY id" => true; "simple order by")]
+    #[test_case::test_case("SELECT id FROM t order\n  /* comment */ by id DESC" => true; "multiline order by with comment")]
+    #[test_case::test_case("SELECT id FROM t" => false; "no order by")]
+    #[test_case::test_case("SELECT 'order by' AS s FROM t" => false; "single quoted string")]
+    #[test_case::test_case("SELECT \"order by\" AS s FROM t" => false; "double quoted string")]
+    #[test_case::test_case("SELECT '''order by''' AS s FROM t" => false; "triple quoted string")]
+    #[test_case::test_case("SELECT `order` FROM t" => false; "backtick identifier")]
+    #[test_case::test_case("SELECT order_by FROM t" => false; "identifier containing order_by")]
+    #[test_case::test_case("SELECT id FROM t -- order by id" => false; "dash line comment")]
+    #[test_case::test_case("SELECT id FROM t # order by id" => false; "hash line comment")]
+    #[test_case::test_case("SELECT id FROM t /* order by id */" => false; "block comment")]
+    fn test_contains_order_by(sql: &str) -> bool {
+        contains_order_by(sql)
+    }
+
+    fn job_with_query_and_dest_table(sql: &str, table_id: &str) -> Job {
+        use google_cloud_bigquery_v2::model::{
+            JobConfiguration, JobConfigurationQuery, TableReference,
+        };
+        Job::new().set_configuration(
+            JobConfiguration::new().set_query(
+                JobConfigurationQuery::new()
+                    .set_query(sql)
+                    .set_destination_table(
+                        TableReference::new()
+                            .set_project_id("p1")
+                            .set_dataset_id("ds1")
+                            .set_table_id(table_id),
+                    ),
+            ),
+        )
+    }
+
     #[test_case::test_case(JobReference::new(), None; "empty job reference")]
     #[test_case::test_case(JobReference::new().set_project_id("p1").set_job_id("j1"), Some(Job::new()); "no destination table")]
     #[test_case::test_case(JobReference::new().set_project_id("p1").set_job_id("j1"), Some(job_with_dest_table("p1", "ds1", "")); "empty destination table id")]
+    #[test_case::test_case(JobReference::new().set_project_id("p1").set_job_id("j1"), Some(job_with_query_and_dest_table("SELECT id FROM t ORDER BY id", "t1")); "order by query")]
+    #[test_case::test_case(JobReference::new().set_project_id("p1").set_job_id("j1"), Some(job_with_query_and_dest_table("", "t1")); "empty query sql")]
+    #[test_case::test_case(JobReference::new().set_project_id("p1").set_job_id("j1"), Some(job_with_query_and_dest_table("SELECT * FROM t", "t1$20260101")); "partition decorator")]
+    #[test_case::test_case(JobReference::new().set_project_id("p1").set_job_id("j1"), Some(job_with_query_and_dest_table("SELECT * FROM t", "t1@1700000000000")); "snapshot decorator")]
     #[tokio::test]
-    async fn test_try_create_read_session_returns_none_without_destination_table(
+    async fn test_try_create_read_session_returns_none_when_ineligible(
         job_ref: JobReference,
         job_response: Option<Job>,
     ) -> TestResult {
@@ -222,25 +380,59 @@ mod tests {
         Ok(())
     }
 
+    #[test_case::test_case(Code::PermissionDenied; "permission denied")]
+    #[test_case::test_case(Code::InvalidArgument; "invalid argument")]
+    #[test_case::test_case(Code::FailedPrecondition; "failed precondition")]
+    #[tokio::test]
+    async fn test_try_create_read_session_falls_back_on_session_errors(code: Code) -> TestResult {
+        let mut mock_job = MockJobService::new();
+        mock_job
+            .expect_get_job()
+            .times(1)
+            .returning(|_, _| Ok(Response::from(job_with_dest_table("p1", "ds1", "t1"))));
+
+        let mut mock_read = MockRead::new();
+        mock_read
+            .expect_create_read_session()
+            .times(1)
+            .returning(move |_, _| {
+                Err(GaxError::service(
+                    Status::default()
+                        .set_code(code)
+                        .set_message("session unavailable for table"),
+                ))
+            });
+
+        let job_service = create_job_service(mock_job);
+        let read_client = crate::client::Read::from_stub(mock_read);
+        let job_ref = JobReference::new().set_project_id("p1").set_job_id("j1");
+        let result = try_create_read_session(
+            &read_client,
+            &job_service,
+            &job_ref,
+            &RequestOptions::default(),
+        )
+        .await?;
+
+        assert_eq!(result, None);
+        Ok(())
+    }
+
     #[test_case::test_case(true; "get_job rpc error")]
     #[test_case::test_case(false; "create_read_session rpc error")]
     #[tokio::test]
     async fn test_try_create_read_session_propagates_rpc_errors(fail_get_job: bool) -> TestResult {
         let mut mock_job = MockJobService::new();
         let mut mock_read = MockRead::new();
-        let denied = |msg: &str| {
-            GaxError::service(
-                Status::default()
-                    .set_code(Code::PermissionDenied)
-                    .set_message(msg),
-            )
+        let rpc_err = |code: Code, msg: &str| {
+            GaxError::service(Status::default().set_code(code).set_message(msg))
         };
 
         if fail_get_job {
             mock_job
                 .expect_get_job()
                 .times(1)
-                .returning(move |_, _| Err(denied("get_job denied")));
+                .returning(move |_, _| Err(rpc_err(Code::PermissionDenied, "get_job denied")));
             mock_read.expect_create_read_session().never();
         } else {
             mock_job
@@ -250,7 +442,7 @@ mod tests {
             mock_read
                 .expect_create_read_session()
                 .times(1)
-                .returning(move |_, _| Err(denied("create_read_session denied")));
+                .returning(move |_, _| Err(rpc_err(Code::Internal, "internal failure")));
         }
 
         let job_service = create_job_service(mock_job);

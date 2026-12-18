@@ -114,7 +114,11 @@ impl Unopened {
         options: RequestOptions,
     ) -> Result<ReaderState, RowError> {
         let project = &job_ref.project_id;
-        let location = job_ref.location.as_deref().unwrap_or("US");
+        let location = job_ref
+            .location
+            .as_deref()
+            .filter(|l| !l.is_empty())
+            .unwrap_or("US");
         let job_id = &job_ref.job_id;
         let stream_name =
             format!("projects/{project}/locations/{location}/jobs/{job_id}/streams/_default");
@@ -231,12 +235,14 @@ pub(super) mod tests {
     ) -> Job {
         Job::new().set_configuration(
             JobConfiguration::new().set_query(
-                JobConfigurationQuery::new().set_destination_table(
-                    TableReference::new()
-                        .set_project_id(project_id)
-                        .set_dataset_id(dataset_id)
-                        .set_table_id(table_id),
-                ),
+                JobConfigurationQuery::new()
+                    .set_query("SELECT * FROM t")
+                    .set_destination_table(
+                        TableReference::new()
+                            .set_project_id(project_id)
+                            .set_dataset_id(dataset_id)
+                            .set_table_id(table_id),
+                    ),
             ),
         )
     }
@@ -595,6 +601,100 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn test_storage_reader_empty_location_defaults_to_us() -> TestResult {
+        let (tx, rx) = mpsc::channel(1);
+        drop(tx);
+
+        let mut mock_read = MockRead::new();
+        mock_read
+            .expect_read_rows()
+            .times(1)
+            .return_once(move |req, _| {
+                assert_eq!(
+                    req.read_stream,
+                    "projects/p1/locations/US/jobs/j1/streams/_default"
+                );
+                Ok(ResponseStream::from(rx))
+            });
+
+        let job_ref = JobReference::default()
+            .set_project_id("p1")
+            .set_location("")
+            .set_job_id("j1");
+
+        let mut reader = default_reader(mock_read, job_ref);
+        assert!(reader.next_record_batch().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_storage_reader_falls_back_to_default_on_session_permission_denied() -> TestResult
+    {
+        let (schema_buf, batch_buf) = encode_int64_schema_and_batch(vec![11, 12])?;
+
+        let mut mock_job = MockJobService::new();
+        mock_job.expect_get_job().times(1).returning(|_, _| {
+            Ok(Response::from(job_with_dest_table(
+                "dest-proj",
+                "_anon_ds",
+                "anon_tbl",
+            )))
+        });
+
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(Ok(arrow_schema_response(schema_buf))).await?;
+        tx.send(Ok(arrow_batch_response(batch_buf))).await?;
+        drop(tx);
+
+        let mut mock_read = MockRead::new();
+        mock_read
+            .expect_create_read_session()
+            .times(1)
+            .returning(|_, _| {
+                Err(GaxError::service(
+                    Status::default()
+                        .set_code(Code::PermissionDenied)
+                        .set_message("session denied"),
+                ))
+            });
+        mock_read
+            .expect_read_rows()
+            .times(1)
+            .return_once(move |req, _| {
+                assert_eq!(
+                    req.read_stream,
+                    "projects/p1/locations/US/jobs/j1/streams/_default"
+                );
+                Ok(ResponseStream::from(rx))
+            });
+
+        let mut reader = StorageReader::new(
+            Arc::new(crate::client::Read::from_stub(mock_read)),
+            create_job_service(mock_job),
+            JobReference::new().set_project_id("p1").set_job_id("j1"),
+            RequestOptions::default(),
+            Some(100),
+        )
+        .with_multi_stream_threshold(50);
+
+        let batch = reader
+            .next_record_batch()
+            .await?
+            .expect("should yield batch from _default stream");
+        assert_eq!(
+            batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("Int64Array column")
+                .values(),
+            &[11, 12]
+        );
+        assert!(reader.next_record_batch().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_storage_reader_propagates_session_creation_error() -> TestResult {
         let mut mock_job = MockJobService::new();
         mock_job.expect_get_job().times(1).returning(|_, _| {
@@ -612,8 +712,8 @@ pub(super) mod tests {
             .returning(|_, _| {
                 Err(GaxError::service(
                     Status::default()
-                        .set_code(Code::PermissionDenied)
-                        .set_message("session denied"),
+                        .set_code(Code::Internal)
+                        .set_message("session internal error"),
                 ))
             });
         mock_read.expect_read_rows().never();
@@ -632,7 +732,7 @@ pub(super) mod tests {
             .await
             .expect_err("should propagate session error");
         assert!(matches!(err, RowError::Rpc { .. }), "{err:?}");
-        assert!(err.to_string().contains("session denied"));
+        assert!(err.to_string().contains("session internal error"));
         assert!(reader.next_record_batch().await?.is_none());
         Ok(())
     }
