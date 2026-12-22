@@ -21,6 +21,7 @@ use crate::model::{
 use crate::query::arrow::{ArrowStreamDecoder, RecordBatchSource};
 use crate::read::Reader;
 use arrow::record_batch::RecordBatch;
+use google_cloud_gax::options::RequestOptionsBuilder;
 
 /// Reads and decodes Arrow [`RecordBatch`]es from a single Storage Read API stream.
 #[derive(Debug)]
@@ -46,12 +47,17 @@ impl SingleStreamReader {
             schema_loaded = true;
         }
 
-        let reader = read_client
+        let mut read_rows = read_client
             .read_rows()
-            .with_options(options)
             .set_read_stream(stream_name)
-            .set_offset(0)
-            .into_reader();
+            .set_offset(0);
+        if let Some(quota_project) = options.quota_project() {
+            read_rows = read_rows.with_quota_project(quota_project);
+        }
+        if let Some(user_agent) = options.user_agent() {
+            read_rows = read_rows.with_user_agent(user_agent);
+        }
+        let reader = read_rows.into_reader();
 
         Ok(Self {
             reader,

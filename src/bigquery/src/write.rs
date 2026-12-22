@@ -57,6 +57,7 @@ mod validate;
 mod status;
 
 #[allow(dead_code)]
+#[allow(rustdoc::private_intra_doc_links)]
 pub(crate) mod generated;
 
 #[cfg(test)]

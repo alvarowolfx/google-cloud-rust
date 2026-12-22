@@ -159,8 +159,8 @@ pub(crate) mod generated;
 /// Clients to interact with Google Cloud BigQuery.
 pub mod client {
     pub use crate::query::client::BigQuery;
+    pub use crate::read::client::Read;
     pub use crate::write::client::Write;
-    pub use crate::write::generated::gapic_storage::client::Read;
     // TODO(#6152) - add Write admin client
 }
 
@@ -189,7 +189,12 @@ pub mod builder {
         pub use crate::write::client_builder::ClientBuilder;
         pub use crate::write::writer_builder::WriterBuilder;
     }
-    pub use crate::write::generated::gapic_storage::builder::read;
+    /// Request and client builders for the [Read][crate::client::Read] client.
+    pub mod read {
+        pub use crate::read::builder::{
+            ClientBuilder, CreateReadSession, ReadRows, SplitReadStream,
+        };
+    }
 }
 
 /// Traits to mock the clients in this library.

@@ -662,4 +662,109 @@ mod tests {
 
         Ok(())
     }
+
+    #[cfg(google_cloud_unstable_bigquery_storage_read)]
+    mod storage_read_policy_tests {
+        use super::BigQuery;
+        use crate::Error;
+        use crate::query::tests::{
+            MockBackoffPolicy, MockJobService, MockRead, create_job_service,
+        };
+        use google_cloud_auth::credentials::anonymous::Builder as Anonymous;
+        use google_cloud_bigquery_v2::model::{JobReference, QueryResponse};
+        use google_cloud_gax::error::rpc::{Code, Status};
+        use google_cloud_gax::response::Response;
+        use google_cloud_gax::retry_policy::RetryPolicy;
+        use google_cloud_gax::retry_result::RetryResult;
+        use google_cloud_gax::retry_state::RetryState;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        mockall::mock! {
+            #[derive(Debug)]
+            pub RetryPolicy {}
+            impl RetryPolicy for RetryPolicy {
+                fn on_error(&self, state: &RetryState, error: Error) -> RetryResult;
+            }
+        }
+
+        #[tokio::test]
+        async fn test_bigquery_storage_read_uses_custom_policies_on_read_rows() -> anyhow::Result<()>
+        {
+            let mut retry = MockRetryPolicy::new();
+            let mut retry_seq = mockall::Sequence::new();
+            retry
+                .expect_on_error()
+                .times(1)
+                .in_sequence(&mut retry_seq)
+                .returning(|_, e| RetryResult::Continue(e));
+            retry
+                .expect_on_error()
+                .times(1)
+                .in_sequence(&mut retry_seq)
+                .returning(|_, e| RetryResult::Exhausted(Error::exhausted(e)));
+
+            let mut backoff = MockBackoffPolicy::new();
+            backoff
+                .expect_on_failure()
+                .times(1)
+                .return_const(Duration::ZERO);
+
+            let mut client = BigQuery::builder()
+                .with_storage_read(true)
+                .with_project_id("p1")
+                .with_credentials(Anonymous::new().build())
+                .with_retry_policy(retry)
+                .with_backoff_policy(backoff)
+                .build()
+                .await?;
+
+            let mut mock_job = MockJobService::new();
+            mock_job.expect_query().times(1).returning(|_, _| {
+                Ok(Response::from(
+                    QueryResponse::new()
+                        .set_job_complete(true)
+                        .set_total_rows(20_000_u64)
+                        .set_job_reference(
+                            JobReference::new()
+                                .set_project_id("p1")
+                                .set_job_id("j1")
+                                .set_location("US"),
+                        ),
+                ))
+            });
+
+            let mut mock_read = MockRead::new();
+            mock_read.expect_read_rows().times(2).returning(|_, _| {
+                Err(Error::service(
+                    Status::default()
+                        .set_code(Code::Unavailable)
+                        .set_message("try again"),
+                ))
+            });
+
+            client.job_service = create_job_service(mock_job);
+            let read_client = client
+                .read_client
+                .take()
+                .expect("storage read client enabled")
+                .as_ref()
+                .clone()
+                .with_stub(mock_read);
+            client.read_client = Some(Arc::new(read_client));
+
+            let mut rows = client.query("SELECT 1").until_done().await?.read();
+            let err = rows
+                .next()
+                .await
+                .expect("should return error")
+                .expect_err("should exhaust BigQuery client retry policy");
+            assert!(
+                err.to_string().contains("try again"),
+                "expected exhausted Unavailable error, got: {err:?}"
+            );
+
+            Ok(())
+        }
+    }
 }

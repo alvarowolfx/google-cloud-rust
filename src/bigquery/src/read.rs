@@ -14,6 +14,8 @@
 
 //! Types related to reading with a [Read][crate::client::Read] client.
 
+pub(crate) mod builder;
+pub(crate) mod client;
 mod reader;
 
 pub mod retry_policy;
